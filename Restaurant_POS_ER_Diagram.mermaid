@@ -119,7 +119,7 @@ erDiagram
     BILLS {
         uuid id PK
         uuid restaurant_id FK "denormalized"
-        uuid order_id FK UK "one bill per order"
+        uuid order_id FK,UK "one bill per order"
         bigint bill_number UK "unique per restaurant"
         numeric subtotal
         numeric discount_amount
