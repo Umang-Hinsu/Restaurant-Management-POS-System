@@ -489,3 +489,93 @@ Bills 1─N Payments
 **Historical data preservation across sync:** unaffected by any of this — `OrderItems.unit_price` was already snapshotted locally at order time, so whatever price the cloud's `MenuItems` table currently shows is irrelevant to a synced historical order. This was true before sync existed and needs no special sync-time handling.
 
 **What to postpone until implementation:** the actual sync engine/worker, retry/backoff policy, a dedicated `SyncLog` table (if you want one for observability), and any conflict-resolution UI. None of these require schema changes beyond the `sync_status`/`origin_device_id` columns already included above — which is the concrete sense in which this schema is "sync-ready without a redesign."
+
+---
+
+## Feature 3 — Kitchen Order Output (KDS or Kitchen Printer)
+
+### Core principle, stated first
+
+`Orders` and `OrderItems` (Sections D.9–D.10) already fully describe the order and its kitchen-progress state (`OrderItems.status`), and neither table has any column referencing a printer, a KDS, or a device. That's intentional and it doesn't change here. **How** the kitchen finds out about an order — paper, screen, or a person walking over and telling them — is an *output/delivery* concern layered on top of the order, never a property of the order itself. A restaurant with literally no printer and no KDS still works: staff read/update `OrderItems.status` straight from the app on any tablet, and nothing below is required.
+
+Everything in this section is therefore **optional infrastructure that sits beside `Orders`/`OrderItems`, never inside them.**
+
+### Analysis: what actually needs modeling?
+
+Three distinct questions hide inside "KDS or printer":
+
+1. **Where should a given item's ticket go?** (routing) — e.g., pizzas to the pizza-station printer, drinks to the bar screen. This only matters once a restaurant has *more than one* output destination.
+2. **What physical output mechanism does a restaurant/station use?** (capability) — printer, KDS, both, or neither.
+3. **Did the ticket actually get delivered, and can it be reprinted?** (delivery tracking) — this is the one place printing is inherently unreliable (paper jams, printer offline, screen disconnected) in a way that order data itself is not.
+
+Each has a different, right-sized answer below.
+
+### Question 1 & 2 — Routing and capability: `KitchenStations` (optional, not "essential")
+
+**Recommendation:** a single lightweight `KitchenStations` table, used **only if** a restaurant has more than one kitchen output destination. A restaurant with one printer, one KDS, or nothing at all needs zero rows in this table — see the fallback below.
+
+| Why a table, not just a column? | A "station" (Grill, Pizza Oven, Bar, Dessert Counter) is a genuine admin-managed entity: it has a name, an output type, and connection details, and it's *referenced by* multiple menu categories — a real many-to-one relationship, the same justification already used for `Floors` in Section J. |
+|---|---|
+| Is it essential? | **No — optional.** Small, single-output restaurants don't need it at all (see fallback). It only earns its place once routing becomes genuinely multi-destination. |
+| Would a simpler column suffice for the simple case? | **Yes.** For a restaurant with exactly one output (or none), a single column on `Restaurants` — `kitchen_output_mode`: `NONE`, `PRINTER`, `KDS`, `BOTH` — plus a small `kitchen_output_config` (connection string/IP/device token) is sufficient. No table needed. |
+
+**`KitchenStations`** (only created/populated for multi-station restaurants):
+
+| Column | Data Type | NULL? | PK | FK | UNIQUE | DEFAULT | Description |
+|---|---|---|---|---|---|---|---|
+| id | UUID | NOT NULL | PK | | | gen_uuid() | Station identifier |
+| restaurant_id | UUID | NOT NULL | | FK → Restaurants.id | | | Tenant scope |
+| name | VARCHAR(100) | NOT NULL | | | UNIQUE per restaurant | | e.g. "Pizza Station", "Bar" |
+| output_type | VARCHAR(20) | NOT NULL | | | | 'PRINTER' | 'PRINTER','KDS','BOTH' |
+| connection_config | TEXT | NULL | | | | NULL | Printer IP/name or KDS device token — opaque to the schema, interpreted by the output service |
+| is_active | BOOLEAN | NOT NULL | | | | TRUE | Disable a station without deleting routing history |
+| created_at | TIMESTAMPTZ | NOT NULL | | | | now() | Audit |
+| updated_at | TIMESTAMPTZ | NOT NULL | | | | now() | Audit |
+
+**Routing FK:** `MenuCategories` gains one **nullable** column: `kitchen_station_id UUID NULL REFERENCES KitchenStations.id`. Nullable is the whole point — `NULL` means "use the restaurant's single default output" (or "no kitchen output at all" for a fully manual restaurant), so a restaurant that never touches `KitchenStations` is unaffected. This is added to `MenuCategories`, not `MenuItems` or `OrderItems` — routing is a menu-management decision (which stations exist and what they handle), not something that needs to vary per line item, and putting it on the category avoids repeating the same station assignment on every item.
+
+No FK is added to `Orders` or `OrderItems` at all. At the moment a ticket needs to be produced, the output service computes routing by joining `OrderItems → MenuItems → MenuCategories → KitchenStations` — the order data stays completely unaware that stations exist.
+
+### Question 3 — Delivery tracking: `KitchenTickets` (optional, recommended once printing is actually implemented)
+
+**The problem this solves:** printing/display delivery can fail in ways order data never should. If `OrderItems.status` depended on "did it print," a jammed printer would silently corrupt kitchen workflow. Keeping delivery tracking in a separate table means a failed print is just a failed print — visible, retryable, reprintable — and never touches the correctness of the order itself.
+
+**Is it essential?** No. The system works without it — the output service can print/display "fire and forget" straight from an `OrderItems` query with no persistence at all. It's recommended for production because reprinting a kitchen ticket ("the printer jammed, print it again") is a near-universal real-world need, and without a record of what was already sent, a reprint either duplicates unrelated items or requires re-deriving state that's already been mutated (e.g., items may have moved to `PREPARING` by then).
+
+**Why a snapshot rather than a live join at reprint time:** by the time someone asks for a reprint, item names/quantities on the live order might already differ from what was first sent (e.g., more items added since). The ticket should show what was sent *at that dispatch*, so its content is snapshotted — the same historical-snapshot pattern already used for `OrderItems.unit_price`.
+
+**Granularity — one ticket per dispatch event, not per order:** because waiters "add additional items to an existing order" over time, and each addition should only print the *new* items rather than reprinting the whole order, a ticket represents one send-to-kitchen event for one station, not the order as a whole. One order can therefore have several `KitchenTickets` over its life (initial round to two stations = 2 tickets; a later added drink = 1 more ticket to the bar station).
+
+| Column | Data Type | NULL? | PK | FK | UNIQUE | DEFAULT | Description |
+|---|---|---|---|---|---|---|---|
+| id | UUID | NOT NULL | PK | | | gen_uuid() | Ticket identifier |
+| order_id | UUID | NOT NULL | | FK → Orders.id | | | Parent order |
+| kitchen_station_id | UUID | NULL | | FK → KitchenStations.id | | NULL | NULL = restaurant's single default output |
+| output_type | VARCHAR(20) | NOT NULL | | | | | 'PRINTER' or 'KDS' — which channel this specific ticket went to |
+| content_snapshot | TEXT/JSON | NOT NULL | | | | | Items, quantities, special instructions, table/session number, waiter name — frozen at dispatch time |
+| status | VARCHAR(20) | NOT NULL | | | | 'PENDING' | 'PENDING','SENT','FAILED','ACKNOWLEDGED' — delivery state, independent of `OrderItems.status` |
+| sent_at | TIMESTAMPTZ | NULL | | | | NULL | When dispatched to the printer/KDS |
+| acknowledged_at | TIMESTAMPTZ | NULL | | | | NULL | Printer confirmed / KDS staff acknowledged, if the hardware supports it |
+| created_by | UUID | NOT NULL | | FK → Users.id | | | Waiter/system that triggered the send |
+| created_at | TIMESTAMPTZ | NOT NULL | | | | now() | Also serves as "reprint history" — a manual reprint is just a new row with the same content_snapshot |
+
+No junction table to individual `OrderItems` is needed — `content_snapshot` is a frozen copy for display/audit/reprint purposes, not something that needs relational queries against live order items.
+
+### What NOT to build here
+
+- **A generic `Devices` table separate from `KitchenStations`** — unnecessary unless one station is ever backed by more than one physical printer/screen (e.g., redundant failover hardware). Fold connection details into `KitchenStations.connection_config` until that need is real.
+- **A `Printers` table distinct from KDS devices** — same reasoning; `KitchenStations.output_type` already distinguishes them, and both are just "a destination this restaurant sends tickets to."
+- **A junction table between `KitchenTickets` and `OrderItems`** — the snapshot approach avoids needing one; add it only if you later need to query "which specific ticket did this line item go out on" relationally rather than by reading the snapshot.
+- **Any FK from `Orders`/`OrderItems` to output infrastructure** — this is the one non-negotiable boundary. Adding e.g. `OrderItems.printer_id` would couple the order model to a specific restaurant's hardware setup and break the "must work independently of KDS/printer/neither" requirement outright.
+- **Mandatory `KitchenStations` rows for every restaurant** — a restaurant with no stations configured simply uses the `Restaurants.kitchen_output_mode` fallback, or nothing at all if staff work entirely off the app screen.
+
+### Decision summary
+
+| Setup | What's used |
+|---|---|
+| No printer, no KDS (fully manual) | Nothing — staff update `OrderItems.status` directly in the app. Zero new tables/rows. |
+| One printer OR one KDS, single output | `Restaurants.kitchen_output_mode` + `kitchen_output_config` columns. No `KitchenStations` row needed. |
+| Multiple stations (e.g., pizza printer + bar screen) | `KitchenStations` rows + `MenuCategories.kitchen_station_id` routing. |
+| Production-grade, any of the above | Add `KitchenTickets` for delivery tracking and reprints. |
+
+In every case, `Orders` and `OrderItems` are untouched — the output mechanism can change, be added, removed, or upgraded from printer to KDS at any point without a single migration to the core order tables.
