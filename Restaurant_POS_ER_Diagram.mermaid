@@ -94,7 +94,7 @@ erDiagram
     ORDERS {
         uuid id PK
         uuid restaurant_id FK "denormalized"
-        uuid dining_session_id FK UK "one order per session"
+        uuid dining_session_id FK-UK "one order per session"
         bigint order_number UK "unique per restaurant"
         varchar status "NEW, IN_PROGRESS, PARTIALLY_READY, READY, SERVED, BILLED, CANCELLED"
         uuid created_by FK
