@@ -1,0 +1,202 @@
+erDiagram
+    RESTAURANTS {
+        uuid id PK
+        varchar name
+        varchar legal_name
+        varchar timezone
+        boolean is_active
+        varchar kitchen_output_mode "NONE, PRINTER, KDS, BOTH"
+        text kitchen_output_config
+        timestamptz created_at
+        timestamptz updated_at
+    }
+
+    USERS {
+        uuid id PK
+        uuid restaurant_id FK
+        varchar full_name
+        varchar email UK "unique per restaurant"
+        varchar phone UK "unique per restaurant"
+        varchar password_hash
+        varchar role "ADMIN, WAITER, COOK, CASHIER"
+        boolean is_active
+        timestamptz created_at
+        timestamptz updated_at
+        timestamptz deleted_at
+    }
+
+    FLOORS {
+        uuid id PK
+        uuid restaurant_id FK
+        varchar name UK "unique per restaurant"
+        smallint display_order
+        boolean is_active
+        timestamptz created_at
+        timestamptz updated_at
+    }
+
+    RESTAURANT_TABLES {
+        uuid id PK
+        uuid restaurant_id FK
+        uuid floor_id FK
+        varchar table_number UK "unique per restaurant"
+        smallint seating_capacity
+        varchar status "AVAILABLE, OCCUPIED, BILL_REQUESTED, PAYMENT_PENDING"
+        boolean is_active
+        timestamptz created_at
+        timestamptz updated_at
+    }
+
+    DINING_SESSIONS {
+        uuid id PK
+        uuid restaurant_id FK
+        bigint session_number UK "unique per restaurant"
+        varchar status "ACTIVE, BILLED, COMPLETED, CANCELLED"
+        smallint party_size
+        uuid opened_by FK
+        timestamptz opened_at
+        timestamptz closed_at
+    }
+
+    DINING_SESSION_TABLES {
+        uuid id PK
+        uuid dining_session_id FK
+        uuid table_id FK "UK where released_at IS NULL"
+        timestamptz assigned_at
+        timestamptz released_at
+    }
+
+    MENU_CATEGORIES {
+        uuid id PK
+        uuid restaurant_id FK
+        uuid kitchen_station_id FK "nullable, optional routing"
+        varchar name UK "unique per restaurant"
+        smallint display_order
+        boolean is_active
+        timestamptz created_at
+        timestamptz updated_at
+    }
+
+    MENU_ITEMS {
+        uuid id PK
+        uuid restaurant_id FK
+        uuid category_id FK
+        varchar name UK "unique per restaurant+category"
+        text description
+        numeric price
+        varchar image_url
+        boolean is_available
+        boolean is_active
+        timestamptz created_at
+        timestamptz updated_at
+    }
+
+    ORDERS {
+        uuid id PK
+        uuid restaurant_id FK "denormalized"
+        uuid dining_session_id FK UK "one order per session"
+        bigint order_number UK "unique per restaurant"
+        varchar status "NEW, IN_PROGRESS, PARTIALLY_READY, READY, SERVED, BILLED, CANCELLED"
+        uuid created_by FK
+        timestamptz created_at
+        timestamptz updated_at
+    }
+
+    ORDER_ITEMS {
+        uuid id PK
+        uuid order_id FK
+        uuid menu_item_id FK "historical reference only"
+        varchar item_name_snapshot
+        numeric unit_price "price at order time"
+        smallint quantity
+        numeric line_total
+        text special_instructions
+        varchar status "NEW, ACCEPTED, PREPARING, READY, SERVED, CANCELLED"
+        timestamptz created_at
+        timestamptz updated_at
+    }
+
+    BILLS {
+        uuid id PK
+        uuid restaurant_id FK "denormalized"
+        uuid order_id FK UK "one bill per order"
+        bigint bill_number UK "unique per restaurant"
+        numeric subtotal
+        numeric discount_amount
+        varchar discount_reason
+        numeric tax_amount
+        numeric total_amount
+        varchar status "PENDING, PARTIALLY_PAID, PAID, CANCELLED"
+        uuid generated_by FK
+        timestamptz created_at
+        timestamptz updated_at
+    }
+
+    PAYMENTS {
+        uuid id PK
+        uuid bill_id FK
+        numeric amount
+        varchar payment_method "CASH, UPI, CARD"
+        varchar status "PENDING, SUCCESS, FAILED, REFUNDED"
+        varchar reference_number
+        uuid received_by FK
+        timestamptz paid_at
+    }
+
+    KITCHEN_STATIONS {
+        uuid id PK
+        uuid restaurant_id FK
+        varchar name UK "unique per restaurant"
+        varchar output_type "PRINTER, KDS, BOTH"
+        text connection_config
+        boolean is_active
+        timestamptz created_at
+        timestamptz updated_at
+    }
+
+    KITCHEN_TICKETS {
+        uuid id PK
+        uuid order_id FK
+        uuid kitchen_station_id FK "nullable = default output"
+        varchar output_type "PRINTER, KDS"
+        text content_snapshot
+        varchar status "PENDING, SENT, FAILED, ACKNOWLEDGED"
+        timestamptz sent_at
+        timestamptz acknowledged_at
+        uuid created_by FK
+        timestamptz created_at
+    }
+
+    RESTAURANTS ||--o{ USERS : employs
+    RESTAURANTS ||--o{ FLOORS : has
+    RESTAURANTS ||--o{ RESTAURANT_TABLES : has
+    RESTAURANTS ||--o{ MENU_CATEGORIES : has
+    RESTAURANTS ||--o{ MENU_ITEMS : has
+    RESTAURANTS ||--o{ DINING_SESSIONS : has
+    RESTAURANTS ||--o{ ORDERS : has
+    RESTAURANTS ||--o{ BILLS : has
+    RESTAURANTS ||--o{ KITCHEN_STATIONS : has
+
+    FLOORS ||--o{ RESTAURANT_TABLES : contains
+
+    DINING_SESSIONS ||--o{ DINING_SESSION_TABLES : occupies
+    RESTAURANT_TABLES ||--o{ DINING_SESSION_TABLES : "assigned via"
+    DINING_SESSIONS ||--|| ORDERS : produces
+
+    MENU_CATEGORIES ||--o{ MENU_ITEMS : contains
+    KITCHEN_STATIONS |o--o{ MENU_CATEGORIES : "routes (optional)"
+
+    ORDERS ||--o{ ORDER_ITEMS : contains
+    MENU_ITEMS ||--o{ ORDER_ITEMS : "referenced by (historical)"
+
+    ORDERS ||--|| BILLS : generates
+    BILLS ||--o{ PAYMENTS : receives
+
+    ORDERS ||--o{ KITCHEN_TICKETS : dispatches
+    KITCHEN_STATIONS |o--o{ KITCHEN_TICKETS : "receives (optional)"
+
+    USERS ||--o{ DINING_SESSIONS : opens
+    USERS ||--o{ ORDERS : creates
+    USERS ||--o{ BILLS : generates
+    USERS ||--o{ PAYMENTS : receives
+    USERS ||--o{ KITCHEN_TICKETS : sends
